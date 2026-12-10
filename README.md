@@ -48,7 +48,7 @@ once `follower_count` crosses the measured cutoff.
 ```text
 app/            api_server/, fanout_worker/, shared/ (config, db, kv, ulid_gen, logger)
 migrations/     001_init.sql
-scripts/        migrate.py, seed.py
+scripts/        migrate.py, seed.py, export_viewers.py
 tests/          pytest integration suite (own pulsefeed_test database)
 loadtest/       k6 scenarios
 docs/           architecture decision records
@@ -215,4 +215,84 @@ Following the seeded celebrity twice returned `follower_count` 100001 then
 `/posts`, `/posts/{post_id}`. The verification users were removed afterwards so
 the dataset is back to the exact seeded counts.
 
-### Phase 02+ — pending
+### Phase 02 — Naive Pull Feed & Baseline Benchmark ✅
+
+`GET /feed?viewer_id=...&limit=20&cursor=...` reads the follow graph directly with
+one SQL statement in `app/api_server/feed.py`:
+
+```sql
+  FROM follows f
+  JOIN posts p ON p.author_id = f.followee_id
+  JOIN users u ON u.id = p.author_id
+ WHERE f.follower_id = $1
+   AND p.deleted_at IS NULL
+   AND ($2::text IS NULL OR p.id < $2)
+ ORDER BY p.id DESC
+ LIMIT $3
+```
+
+Pagination is keyset-only — `posts.id` is a time-sortable ULID primary key, so
+`id < cursor` plus the backward index scan both filters and orders without an
+`OFFSET`. `next_cursor` is returned only when a full page was read. Soft-deleted
+posts never appear, and an unknown viewer gets an empty feed rather than a 404.
+
+Every response (including `404`/`422`) carries `X-Response-Time-Ms` and
+`X-DB-Queries`. The count comes from an asyncpg query logger that increments a
+per-request counter; the driver's own connection-recycling script is filtered out,
+so `/feed` reports exactly `1`, and Phase 03 can prove its batch hydration count.
+
+Load test: `scripts/export_viewers.py` (`make viewers`) samples 200 seeded users
+with at least ten followees into `loadtest/viewers.json`. `loadtest/baseline.js`
+runs 100 constant VUs for 30 s, each reading up to three pages (`limit=20`) of its
+viewer's feed. `summaryTrendStats` enables p50/p99, and `handleSummary` prints a
+compact JSON result.
+
+Verification — `make loadtest` against the seeded dataset on the same 2 vCPU
+Docker Desktop host, with Postgres 16.16 and Redis 7.4.12 running locally:
+
+```text
+$ make viewers
+wrote 200 viewer ids to loadtest\viewers.json
+
+$ make loadtest
+{
+  "scenario": "phase-02 naive pull feed",
+  "vus": 100,
+  "duration": "30s",
+  "requests": 18990,
+  "req_per_sec": 629.9,
+  "failed_rate": 0,
+  "p50_ms": 140.5397,
+  "p90_ms": 181.35251000000002,
+  "p99_ms": 572.0151310000009,
+  "max_ms": 5560.1265
+}
+```
+
+| Phase 02 baseline (naive JOIN) | Value |
+| --- | --- |
+| Load | 100 VUs × 30 s, 3 pages/iteration |
+| Requests | 18,990 (629.9 req/s) |
+| Failed requests | 0% |
+| p50 latency | **140.5 ms** |
+| p90 latency | 181.4 ms |
+| p99 latency | **572.0 ms** |
+| Max latency | 5,560.1 ms |
+
+This is the number Phase 03 must beat. The tail is the JOIN doing per-page work
+against 1M follow edges; Redis timeline reads plus one batch hydration replace it.
+
+Verification — `make test` (23 tests; the new `tests/test_feed.py` covers
+follow-graph filtering, newest-first ordering, keyset pagination with no gaps or
+duplicates, soft-delete exclusion, limit validation, and the timing/query headers):
+
+```text
+$ make test
+.......................                                                  [100%]
+23 passed in 4.51s
+```
+
+Live pagination check against the running API confirmed `next_cursor` walking the
+second page without repeating the first, and the access log stayed error-free.
+
+### Phase 03+ — pending

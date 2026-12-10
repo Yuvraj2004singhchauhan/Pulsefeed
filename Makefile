@@ -1,8 +1,9 @@
 SHELL := /bin/bash
 
 COMPOSE := docker compose
+K6 ?= k6
 
-.PHONY: up down logs ps migrate seed psql run-api test
+.PHONY: up down logs ps migrate seed psql run-api viewers loadtest test
 
 ## Start Postgres and Redis and block until both healthchecks pass.
 up:
@@ -31,6 +32,14 @@ psql:
 ## Serve the API with autoreload on http://localhost:8000
 run-api:
 	uv run uvicorn app.api_server.main:app --reload --port 8000
+
+## Export seeded viewer ids for the k6 load tests.
+viewers:
+	uv run python scripts/export_viewers.py
+
+## k6 baseline: 100 VUs paginating through GET /feed.
+loadtest: viewers
+	$(K6) run loadtest/baseline.js
 
 test:
 	uv run pytest

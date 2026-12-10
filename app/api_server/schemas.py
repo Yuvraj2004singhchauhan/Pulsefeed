@@ -45,3 +45,22 @@ class PostOut(BaseModel):
     body: str
     deleted_at: datetime | None
     created_at: datetime
+
+
+class FeedAuthor(BaseModel):
+    id: str
+    handle: str
+    display_name: str
+
+
+class FeedItem(BaseModel):
+    id: str
+    author_id: str
+    body: str
+    created_at: datetime
+    author: FeedAuthor
+
+
+class FeedPage(BaseModel):
+    items: list[FeedItem]
+    next_cursor: str | None = None
