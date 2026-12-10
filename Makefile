@@ -3,7 +3,7 @@ SHELL := /bin/bash
 COMPOSE := docker compose
 K6 ?= k6
 
-.PHONY: up down logs ps migrate seed psql run-api viewers loadtest test
+.PHONY: up down logs ps migrate seed psql run-api run-worker backfill viewers loadtest test
 
 ## Start Postgres and Redis and block until both healthchecks pass.
 up:
@@ -32,6 +32,14 @@ psql:
 ## Serve the API with autoreload on http://localhost:8000
 run-api:
 	uv run uvicorn app.api_server.main:app --reload --port 8000
+
+## Fanout-on-write worker: consumes stream:post_created into Redis timelines.
+run-worker:
+	uv run python -m app.fanout_worker
+
+## Rebuild Redis timelines from the Postgres posts/follows dataset.
+backfill:
+	uv run python scripts/backfill_timelines.py
 
 ## Export seeded viewer ids for the k6 load tests.
 viewers:

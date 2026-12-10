@@ -27,6 +27,18 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_max_connections: int = 50
 
+    # Phase 03: fanout-on-write.
+    post_stream: str = "stream:post_created"
+    fanout_group: str = "fanout"
+    # Empty means "<hostname>-<pid>"; every worker process gets its own name.
+    fanout_consumer: str = ""
+    fanout_read_batch: int = 10
+    fanout_read_block_ms: int = 1000
+    # A pending entry idle for this long is reclaimed from a dead consumer.
+    fanout_claim_idle_ms: int = 30_000
+    follow_page_size: int = 1_000
+    timeline_max_length: int = 500
+
     jwt_secret: str = "dev-insecure-change-me"
     jwt_algorithm: str = "HS256"
     jwt_ttl_seconds: int = 60 * 60 * 24

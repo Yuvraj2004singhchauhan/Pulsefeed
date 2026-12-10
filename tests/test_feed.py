@@ -1,10 +1,14 @@
-"""Phase 02 integration tests: keyset-paginated pull feed and response headers."""
+"""Phase 03 integration tests: Redis timeline feed with batch hydration."""
 
 from __future__ import annotations
 
+import asyncpg
 import httpx
 import pytest
+import redis.asyncio as redis
 from conftest import create_user
+
+from app.fanout_worker.worker import drain_once
 
 
 async def follow(client: httpx.AsyncClient, follower: dict, followee: dict) -> None:
@@ -20,13 +24,21 @@ async def post(client: httpx.AsyncClient, author: dict, body: str) -> dict:
     return response.json()
 
 
-async def test_feed_contains_only_followed_authors(client: httpx.AsyncClient) -> None:
+async def fanout(db: asyncpg.Connection, kv: redis.Redis) -> int:
+    """Drain the post stream the way the worker does in production."""
+    return await drain_once(db, kv)
+
+
+async def test_feed_contains_only_followed_authors(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     stranger = await create_user(client, "stranger")
     await follow(client, viewer, author)
     await post(client, author, "followed post")
     await post(client, stranger, "stranger post")
+    await fanout(db, kv)
 
     response = await client.get("/feed", params={"viewer_id": viewer["id"]})
 
@@ -39,13 +51,17 @@ async def test_feed_contains_only_followed_authors(client: httpx.AsyncClient) ->
         "display_name": "Author",
     }
     assert body["next_cursor"] is None
+    assert response.headers["X-Feed-Source"] == "redis"
 
 
-async def test_feed_is_ordered_newest_first(client: httpx.AsyncClient) -> None:
+async def test_feed_is_ordered_newest_first(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     await follow(client, viewer, author)
     created = [await post(client, author, f"post {n}") for n in range(3)]
+    await fanout(db, kv)
 
     response = await client.get("/feed", params={"viewer_id": viewer["id"]})
     items = response.json()["items"]
@@ -56,12 +72,13 @@ async def test_feed_is_ordered_newest_first(client: httpx.AsyncClient) -> None:
 
 
 async def test_feed_keyset_pagination_has_no_gaps_or_duplicates(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
 ) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     await follow(client, viewer, author)
     created = {(await post(client, author, f"post {n}"))["id"] for n in range(5)}
+    await fanout(db, kv)
 
     seen: list[str] = []
     cursor = None
@@ -81,17 +98,36 @@ async def test_feed_keyset_pagination_has_no_gaps_or_duplicates(
     assert set(seen) == created
 
 
-async def test_feed_hides_soft_deleted_posts(client: httpx.AsyncClient) -> None:
+async def test_feed_hides_soft_deleted_posts(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     await follow(client, viewer, author)
     kept = await post(client, author, "kept")
     removed = await post(client, author, "removed")
+    await fanout(db, kv)
     assert (await client.delete(f"/posts/{removed['id']}")).status_code == 204
 
     response = await client.get("/feed", params={"viewer_id": viewer["id"]})
 
     assert [item["id"] for item in response.json()["items"]] == [kept["id"]]
+
+
+async def test_feed_hides_posts_deleted_from_the_postgres_row(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
+    viewer = await create_user(client, "viewer")
+    author = await create_user(client, "author")
+    await follow(client, viewer, author)
+    await post(client, author, "gone")
+    await fanout(db, kv)
+    # Only Postgres is updated: the timeline entry still points at the post.
+    await db.execute("UPDATE posts SET deleted_at = NOW()")
+
+    response = await client.get("/feed", params={"viewer_id": viewer["id"]})
+
+    assert response.json()["items"] == []
 
 
 async def test_feed_for_unknown_viewer_is_empty(client: httpx.AsyncClient) -> None:
@@ -112,8 +148,14 @@ async def test_response_headers_are_always_present(
     assert "X-DB-Queries" in response.headers
 
 
-async def test_feed_reports_exactly_one_database_query(client: httpx.AsyncClient) -> None:
+async def test_feed_reports_exactly_one_database_query(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
     viewer = await create_user(client, "viewer")
+    author = await create_user(client, "author")
+    await follow(client, viewer, author)
+    await post(client, author, "one query")
+    await fanout(db, kv)
 
     response = await client.get("/feed", params={"viewer_id": viewer["id"]})
 

@@ -9,8 +9,11 @@
 
 import http from 'k6/http';
 import { check, fail } from 'k6';
+import { Trend } from 'k6/metrics';
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost:8000';
+// 127.0.0.1 rather than localhost: name resolution adds ~200 ms per connection
+// on some Windows hosts and would swamp the feed latency being measured.
+const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8000';
 const VUS = Number(__ENV.VUS || 100);
 const DURATION = __ENV.DURATION || '30s';
 const PAGES = Number(__ENV.PAGES || 3);
@@ -20,6 +23,10 @@ const viewers = JSON.parse(open('./viewers.json'));
 if (!viewers.length) {
   fail('loadtest/viewers.json is empty; run `make viewers` after `make seed`');
 }
+
+// Server-side handler time, so feed cost can be compared even when the host is
+// too CPU-starved for the client-observed latency to show it.
+const serverLatency = new Trend('server_latency', true);
 
 export const options = {
   scenarios: {
@@ -49,6 +56,10 @@ export default function () {
     if (response.status !== 200) {
       return;
     }
+    const serverMs = Number(response.headers['X-Response-Time-Ms']);
+    if (!Number.isNaN(serverMs)) {
+      serverLatency.add(serverMs);
+    }
 
     cursor = response.json('next_cursor');
     if (!cursor) {
@@ -60,8 +71,9 @@ export default function () {
 export function handleSummary(data) {
   const latency = data.metrics.http_req_duration.values;
   const failed = data.metrics.http_req_failed.values;
+  const server = data.metrics.server_latency ? data.metrics.server_latency.values : null;
   const result = {
-    scenario: 'phase-02 naive pull feed',
+    scenario: __ENV.SCENARIO || 'feed load',
     vus: VUS,
     duration: DURATION,
     requests: data.metrics.http_reqs.values.count,
@@ -71,6 +83,8 @@ export function handleSummary(data) {
     p90_ms: latency['p(90)'],
     p99_ms: latency['p(99)'],
     max_ms: latency.max,
+    server_p50_ms: server ? Number(server['p(50)'].toFixed(2)) : null,
+    server_p99_ms: server ? Number(server['p(99)'].toFixed(2)) : null,
   };
   return { stdout: '\n' + JSON.stringify(result, null, 2) + '\n' };
 }

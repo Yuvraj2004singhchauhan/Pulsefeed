@@ -17,14 +17,18 @@ import asyncpg
 import httpx
 import pytest
 import pytest_asyncio
+import redis.asyncio as redis
 
 from app.api_server.main import create_app
 from app.shared.config import get_settings
 from app.shared.db import close_pool, init_pool
+from app.shared.kv import close_kv, get_kv, init_kv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS = sorted((PROJECT_ROOT / "migrations").glob("*.sql"))
 TEST_DB_NAME = "pulsefeed_test"
+# Timelines and streams live in their own Redis database, never in dev db 0.
+TEST_REDIS_DB = 15
 
 
 def _with_database(url: str, name: str) -> str:
@@ -37,6 +41,14 @@ def test_database_url() -> str:
     if explicit:
         return explicit
     return _with_database(get_settings().database_url, TEST_DB_NAME)
+
+
+def test_redis_url() -> str:
+    explicit = os.environ.get("TEST_REDIS_URL")
+    if explicit:
+        return explicit
+    parts = urlsplit(get_settings().redis_url)
+    return urlunsplit(parts._replace(path=f"/{TEST_REDIS_DB}"))
 
 
 async def _prepare_database() -> None:
@@ -78,13 +90,22 @@ async def db() -> asyncpg.Connection:
 
 @pytest_asyncio.fixture
 async def client(db: asyncpg.Connection) -> httpx.AsyncClient:
-    """API client bound to the test database (no lifespan, so pool is injected here)."""
+    """API client bound to the test database and Redis db (no app lifespan)."""
     await init_pool(test_database_url())
+    kv = init_kv(test_redis_url())
+    await kv.flushdb()
     app = create_app()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://pulsefeed.test") as http:
         yield http
+    await close_kv()
     await close_pool()
+
+
+@pytest_asyncio.fixture
+async def kv(client: httpx.AsyncClient) -> redis.Redis:
+    """The flushed test Redis client (created by the ``client`` fixture)."""
+    return get_kv()
 
 
 async def create_user(

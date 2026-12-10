@@ -279,8 +279,9 @@ $ make loadtest
 | p99 latency | **572.0 ms** |
 | Max latency | 5,560.1 ms |
 
-This is the number Phase 03 must beat. The tail is the JOIN doing per-page work
-against 1M follow edges; Redis timeline reads plus one batch hydration replace it.
+This is the number Phase 03 set out to beat. The tail is the JOIN doing per-page
+work against 1M follow edges; Redis timeline reads plus one batch hydration
+replace it — see the Phase 03 measurement for what actually happened on this host.
 
 Verification — `make test` (23 tests; the new `tests/test_feed.py` covers
 follow-graph filtering, newest-first ordering, keyset pagination with no gaps or
@@ -295,4 +296,116 @@ $ make test
 Live pagination check against the running API confirmed `next_cursor` walking the
 second page without repeating the first, and the access log stayed error-free.
 
-### Phase 03+ — pending
+### Phase 03 — Event Stream & Fanout-on-Write Worker ✅ (benchmark caveat below)
+
+`POST /posts` now publishes `post_id` + `author_id` to the Redis stream
+`stream:post_created`. The new `app/fanout_worker` process runs a consumer group
+(`fanout`, `XREADGROUP ... BLOCK 1000`) and, for every entry:
+
+1. `ZADD author_posts:<author_id> <ulid_ts> <post_id>`,
+2. pages the followers in batches of 1,000 ordered by `follower_id`,
+3. pipelines `ZADD timeline:<follower_id>` + `ZREMRANGEBYRANK` (trim to 500),
+4. `XACK`s the entry only after every batch has been flushed.
+
+A worker that dies mid-fanout leaves the entry pending; another worker claims it
+with `XAUTOCLAIM` once it has been idle for `fanout_claim_idle_ms` (30 s) and
+replays it. Replays are idempotent — the sorted-set member is the post id, so a
+second `ZADD` cannot duplicate a timeline entry.
+
+`GET /feed` no longer reads `follows`. It loads the newest `limit + 1` ids from
+`timeline:<viewer_id>` (page boundary = score/ULID position, no offset) and
+hydrates them with one `WHERE id = ANY($1::text[])` query. Responses carry
+`X-Feed-Source: redis` (the Phase 07 fallback will set `postgres-fallback`) and
+still report `X-DB-Queries: 1`.
+
+New commands: `make run-worker` (the worker) and `make backfill`
+(`scripts/backfill_timelines.py`), which rebuilds timelines for rows that predate
+the worker. The backfill reads the follow graph once, ordered by `followee_id`,
+and issues one grouped `ZADD` plus one trim per follower per author batch.
+
+Verification — 31 tests (`make test`; new `tests/test_fanout.py` covers event
+publication, follower batching past 1,000, trim to the configured length,
+idempotent replay, XAUTOCLAIM recovery, and malformed entries):
+
+```text
+$ make test
+...............................                                          [100%]
+31 passed in 7.81s
+```
+
+Verification — backfill of the seeded 100k-user dataset:
+
+```text
+$ make backfill
+reset         100,000 keys matching timeline:*
+reset           1,000 keys matching author_posts:*
+authors       100,001 author_posts keys from 100,020 posts
+follows     1,000,000 edges -> 1,000,000 timeline writes in  54.5s
+backfilled  100,020 posts, 1,000,000 edges -> 1,000,000 timeline writes (trim 500) in 54.5s
+```
+
+Verification — crash/restart. The worker was killed mid-run, a celebrity post
+was created while it was down, a second consumer read the entry and died before
+acking it (pending, owned by `ghost`), and the worker was restarted:
+
+```text
+$ redis-cli XPENDING stream:post_created fanout     # worker down, ghost died
+1
+$ redis-cli ZSCORE timeline:<follower> <post_id>    # not fanned out yet
+(nil)
+$ uv run python -m app.fanout_worker
+{"message": "fanned out post", "stream_id": "1796912589535-0", "timelines": 100000, ...}
+{"message": "reclaimed pending entries", "count": 1, ...}
+
+$ redis-cli XPENDING stream:post_created fanout
+0
+$ <SCAN every timeline:* and ZSCORE the post id>
+100000
+```
+
+Zero lost and zero duplicate entries: the post is in exactly 100,000 follower
+timelines (the celebrity's follower count) after the reclaim, and the feed for a
+follower immediately shows it at the top.
+
+#### Benchmark: Phase 02 vs Phase 03
+
+Both rows were re-measured on the same host, the same 2-vCPU Docker Desktop
+environment, `127.0.0.1` (a `localhost` URL adds ~200 ms of name-resolution
+latency on this machine), 100 VUs × 30 s, 3 pages per iteration. The Phase 02 row
+comes from a throwaway server exposing the exact Phase 02 SQL with the same
+middleware, run back-to-back with Phase 03.
+
+| Metric | Phase 02 naive JOIN | Phase 03 Redis timeline |
+| --- | --- | --- |
+| Requests | 16,344 | 12,628 |
+| Throughput | 542 req/s | 418 req/s |
+| Failed | 0% | 0% |
+| p50 (client) | **162.5 ms** | 230.0 ms |
+| p90 (client) | 263.4 ms | 276.0 ms |
+| p99 (client) | 534.1 ms | **446.1 ms** |
+| Server p50 (`X-Response-Time-Ms`) | 139.6 ms | 200.6 ms |
+| Server p99 | 445.4 ms | 370.4 ms |
+
+`baseline.js` now also records the server-side `X-Response-Time-Ms` as
+`server_latency`, because client latency on this host is dominated by CPU
+contention between k6 and the single-process uvicorn worker.
+
+What the numbers actually say:
+
+- p99 improves ~16% (534 → 446 ms) and the tail is more stable, but **p50 is
+  worse and throughput drops**. The spec expected a sharp p99 drop; that did not
+  happen here.
+- The reason is dataset shape, not the join plan. Seeded viewers follow ~10
+  accounts that have one post each, so the Phase 02 keyset JOIN touches ~10 index
+  entries and returns in well under a millisecond. Single-VU server time is
+  4.1 ms (Phase 02) vs 5.3 ms (Phase 03): the difference is essentially the added
+  Docker-networked Redis round trip, not SQL work.
+- Phase 03 still delivers its structural goals: `GET /feed` never reads the
+  follow graph, a page costs exactly one Postgres query regardless of how many
+  authors appear, and fanout is crash-safe.
+
+The win this phase was designed for would need a heavier read path — viewers
+following many high-volume accounts, or Postgres under concurrent write load.
+That is what Phase 04's celebrity case will separately measure.
+
+### Phase 04+ — pending

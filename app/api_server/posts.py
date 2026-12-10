@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncpg
+import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from app.api_server.deps import get_db
+from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import CreatePostRequest, PostOut
+from app.shared.config import get_settings
 from app.shared.ulid_gen import new_ulid
 
 router = APIRouter(prefix="/posts", tags=["posts"])
@@ -16,9 +18,11 @@ POST_COLUMNS = "id, author_id, body, deleted_at, created_at"
 
 @router.post("", response_model=PostOut, status_code=status.HTTP_201_CREATED)
 async def create_post(
-    payload: CreatePostRequest, pool: asyncpg.Pool = Depends(get_db)
+    payload: CreatePostRequest,
+    pool: asyncpg.Pool = Depends(get_db),
+    kv: redis.Redis = Depends(get_redis),
 ) -> PostOut:
-    """Insert a post with a ULID id; the FK violation means the author is unknown."""
+    """Insert a post with a ULID id and publish it for the fanout worker."""
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -36,12 +40,23 @@ async def create_post(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"unknown author id: {payload.author_id}",
         ) from exc
+
+    # Committed before the event is published: the worker can only fan out a
+    # post that already exists, and the stream is durable once XADD returns.
+    await kv.xadd(
+        get_settings().post_stream,
+        {"post_id": row["id"], "author_id": row["author_id"]},
+    )
     return PostOut(**dict(row))
 
 
 @router.delete("/{post_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_post(post_id: str, pool: asyncpg.Pool = Depends(get_db)) -> Response:
-    """Soft-delete a post; a repeat delete stays a no-op rather than an error."""
+    """Soft-delete a post; a repeat delete stays a no-op rather than an error.
+
+    Timeline entries are left untouched: hydration filters ``deleted_at`` so a
+    deleted post disappears from every feed without a fanout sweep.
+    """
     async with pool.acquire() as conn:
         deleted = await conn.fetchval(
             """
