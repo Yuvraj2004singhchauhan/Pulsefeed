@@ -44,7 +44,7 @@ async def _timing_middleware(request: Request, call_next) -> Response:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="PulseFeed API", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="PulseFeed API", version="0.5.0", lifespan=lifespan)
     app.middleware("http")(_timing_middleware)
     app.include_router(users_router)
     app.include_router(posts_router)

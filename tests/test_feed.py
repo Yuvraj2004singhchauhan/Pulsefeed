@@ -150,19 +150,22 @@ async def test_response_headers_are_always_present(
     assert "X-DB-Queries" in response.headers
 
 
-async def test_feed_reports_two_database_queries(
+async def test_feed_reports_cold_then_warm_query_counts(
     client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
 ) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     await follow(client, viewer, author)
-    await post(client, author, "two queries")
+    await post(client, author, "cache warming")
     await fanout(db, kv)
 
-    response = await client.get("/feed", params={"viewer_id": viewer["id"]})
+    cold = await client.get("/feed", params={"viewer_id": viewer["id"]})
+    warm = await client.get("/feed", params={"viewer_id": viewer["id"]})
 
-    # Phase 04: one query for celebrity followees, one batch hydration query.
-    assert response.headers["X-DB-Queries"] == "2"
+    # Phase 04: celebrity followees, then Phase 05: posts and authors on miss.
+    assert cold.headers["X-DB-Queries"] == "3"
+    # Phase 05: everything hydrated is served from the Redis payload cache.
+    assert warm.headers["X-DB-Queries"] == "1"
 
 
 async def _make_celebrity(client: httpx.AsyncClient, db: asyncpg.Connection) -> dict:

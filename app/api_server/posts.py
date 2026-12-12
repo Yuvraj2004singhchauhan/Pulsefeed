@@ -6,6 +6,7 @@ import asyncpg
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from app.api_server.cache import post_key, user_key
 from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import CreatePostRequest, PostOut
 from app.shared.config import get_settings
@@ -51,19 +52,25 @@ async def create_post(
 
 
 @router.delete("/{post_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_post(post_id: str, pool: asyncpg.Pool = Depends(get_db)) -> Response:
+async def delete_post(
+    post_id: str,
+    pool: asyncpg.Pool = Depends(get_db),
+    kv: redis.Redis = Depends(get_redis),
+) -> Response:
     """Soft-delete a post; a repeat delete stays a no-op rather than an error.
 
     Timeline entries are left untouched: hydration filters ``deleted_at`` so a
-    deleted post disappears from every feed without a fanout sweep.
+    deleted post disappears from every feed without a fanout sweep. The cached
+    post payload (and the author card hydrated beside it) is dropped so a warm
+    cache cannot keep serving the body.
     """
     async with pool.acquire() as conn:
-        deleted = await conn.fetchval(
+        deleted = await conn.fetchrow(
             """
             UPDATE posts
                SET deleted_at = NOW()
              WHERE id = $1 AND deleted_at IS NULL
-            RETURNING id
+            RETURNING id, author_id
             """,
             post_id,
         )
@@ -73,4 +80,6 @@ async def delete_post(post_id: str, pool: asyncpg.Pool = Depends(get_db)) -> Res
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown post id: {post_id}"
                 )
+        else:
+            await kv.delete(post_key(post_id), user_key(deleted["author_id"]))
     return Response(status_code=status.HTTP_204_NO_CONTENT)

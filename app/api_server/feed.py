@@ -5,9 +5,14 @@ Celebrity posts (authors at or above ``fanout_threshold`` followers) are never
 pushed: the worker only keeps them in ``author_posts:<author_id>``. ``GET /feed``
 therefore reads the viewer's pre-pushed ids, fetches the newest ids of every
 celebrity the viewer follows, and merges all the sorted id lists in memory with
-``heapq.merge``. The result is deduplicated and sliced before one batch hydration
-query, so a page still costs one Postgres query for the posts plus one for the
-viewer's celebrity followees.
+``heapq.merge``. The result is deduplicated and sliced before hydration.
+
+Phase 05 adds the Redis payload cache in ``app.api_server.cache``: post bodies
+and author cards are read from ``post:<id>`` / ``user:<id>`` and only the misses
+reach Postgres, coalesced through a singleflight so a cold viral post costs one
+query no matter how many readers arrive at once. A warm page therefore costs a
+single Postgres query (the viewer's celebrity followees); a cold one costs three
+(celebrity followees, posts, authors).
 
 Page boundaries remain keyset positions in the sorted sets (score = ULID
 millisecond timestamp, member = post id), so no page ever shifts under concurrent
@@ -16,12 +21,14 @@ writes.
 
 from __future__ import annotations
 
+import asyncio
 import heapq
 
 import asyncpg
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, Query, Response
 
+from app.api_server.cache import hydrate_posts, hydrate_users
 from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import FeedAuthor, FeedItem, FeedPage
 from app.fanout_worker.worker import author_key, timeline_key
@@ -29,17 +36,6 @@ from app.shared.config import get_settings
 from app.shared.ulid_gen import ulid_timestamp_ms
 
 router = APIRouter(prefix="/feed", tags=["feed"])
-
-# One statement for the whole page, no matter how many authors are on it.
-HYDRATE_SQL = """
-SELECT p.id, p.author_id, p.body, p.created_at,
-       u.handle       AS author_handle,
-       u.display_name AS author_display_name
-  FROM posts p
-  JOIN users u ON u.id = p.author_id
- WHERE p.id = ANY($1::text[])
-   AND p.deleted_at IS NULL
-"""
 
 # The viewer's celebrity followees: their posts are merged at read time.
 CELEBRITY_FOLLOWEES_SQL = """
@@ -140,34 +136,39 @@ async def get_feed(
     kv: redis.Redis = Depends(get_redis),
 ) -> FeedPage:
     """Return the viewer's pre-computed timeline merged with celebrity posts."""
-    timeline_ids = await _timeline_ids(kv, viewer_id, limit, cursor)
-    celebrities = await _celebrity_followees(pool, viewer_id)
+    # The viewer's timeline and celebrity followees are independent: overlap them.
+    timeline_ids, celebrities = await asyncio.gather(
+        _timeline_ids(kv, viewer_id, limit, cursor),
+        _celebrity_followees(pool, viewer_id),
+    )
     celebrity_ids = await _celebrity_ids(kv, celebrities, limit, cursor)
-    post_ids = _merge_ids([timeline_ids, *celebrity_ids], cursor, limit)
+    merged_ids = _merge_ids([timeline_ids, *celebrity_ids], cursor, limit)
+    post_ids = merged_ids[:limit]
 
-    rows = await pool.fetch(HYDRATE_SQL, post_ids[:limit]) if post_ids else []
-    by_id = {row["id"]: row for row in rows}
+    posts = await hydrate_posts(pool, kv, post_ids)
+    authors = await hydrate_users(
+        pool, kv, [post["author_id"] for post in posts.values()]
+    )
 
     items: list[FeedItem] = []
-    for post_id in post_ids[:limit]:
-        row = by_id.get(post_id)
-        if row is None:  # soft-deleted since it was written
+    for post_id in post_ids:
+        post = posts.get(post_id)
+        if post is None:  # soft-deleted since it was written
+            continue
+        author = authors.get(post["author_id"])
+        if author is None:  # author row vanished; nothing to render
             continue
         items.append(
             FeedItem(
-                id=row["id"],
-                author_id=row["author_id"],
-                body=row["body"],
-                created_at=row["created_at"],
-                author=FeedAuthor(
-                    id=row["author_id"],
-                    handle=row["author_handle"],
-                    display_name=row["author_display_name"],
-                ),
+                id=post["id"],
+                author_id=post["author_id"],
+                body=post["body"],
+                created_at=post["created_at"],
+                author=FeedAuthor(**author),
             )
         )
 
     # A full page with a spare id behind it means there is a next page.
-    next_cursor = post_ids[limit - 1] if len(post_ids) > limit else None
+    next_cursor = merged_ids[limit - 1] if len(merged_ids) > limit else None
     response.headers["X-Feed-Source"] = "redis"
     return FeedPage(items=items, next_cursor=next_cursor)

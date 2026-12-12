@@ -504,4 +504,83 @@ from 612.6 ms to 477.1 ms, and throughput is 13% lower because every feed read n
 runs the extra celebrity-followee lookup. The threshold rationale and the full
 measurement are recorded in `docs/adr-001-threshold.md`.
 
-### Phase 05+ — pending
+### Phase 05 — Post Caching & Singleflight Stampede Protection ✅
+
+Hydrated payloads now live in Redis for five minutes
+(`cache_ttl_seconds`, default 300), written and read by
+`app/api_server/cache.py`:
+
+- `post:<post_id>` -> `{id, author_id, body, created_at}`
+- `user:<user_id>` -> `{id, handle, display_name}`
+
+A feed page reads both sets with two `MGET` round trips; only ids that missed
+reach Postgres. `DELETE /posts/{id}` removes the post's cache entry (and the
+author card hydrated beside it) in the same handler, so a warm cache cannot keep
+serving a deleted body. Soft-deleted posts are never cached.
+
+`app/shared/singleflight.py` implements the coalescing primitive: a
+`dict[str, asyncio.Future]` guarded by the event loop. The first caller for a key
+runs the loader; every caller that arrives while it is in flight awaits the same
+future. Failed or cancelled flights are removed immediately so the next reader
+retries instead of inheriting a poisoned entry. Hydration keys are the sorted
+set of missing ids, so a burst of readers hitting the same cold page collapses
+into exactly one database query.
+
+`X-DB-Queries` therefore tells the caching story directly: a **cold** feed page
+costs 3 queries (celebrity followees, posts, authors) and a **warm** page costs
+1 (celebrity followees only). The viewer timeline read and the celebrity-followee
+lookup are now overlapped with `asyncio.gather`, since they are independent.
+
+Verification — `make test` (41 tests; new coverage for singleflight coalescing,
+retry after failure, cache TTL/keys, delete invalidation, and the 200-reader
+stampede):
+
+```text
+$ make test
+.........................................                                [100%]
+41 passed in 11.03s
+```
+
+The stampede test fires 200 concurrent `GET /feed` requests at a cold post and
+counts the hydration statements that reach Postgres:
+
+```text
+assert post_queries == 1, "200 concurrent misses must collapse into one query"
+# 200 responses, all 200 OK, all containing the post
+```
+
+#### Benchmark: Phase 04 vs Phase 05
+
+Same seeded dataset, host, `127.0.0.1`, and `loadtest/baseline.js`
+(100 VUs × 30 s, 3 pages, limit 20). **Before** is the committed Phase 04 code.
+**After** is the same test with the payload cache warm, immediately following a
+cold-cache run.
+
+| Metric | Before (no cache) | After (warm cache) |
+| --- | --- | --- |
+| Postgres queries, warm page | 2 | **1** |
+| Postgres queries, cold page | 2 | 3 |
+| Throughput | 286–292 req/s | 249–294 req/s |
+| p50 latency | 338–339 ms | 273–350 ms |
+| p99 latency | 478–588 ms | 484–1,730 ms |
+| Server p50 (`X-Response-Time-Ms`) | 317.1 ms | **231–318 ms** |
+| Server p99 | 438–466 ms | 414–1,670 ms |
+
+What the numbers actually say:
+
+- Caching removes both hydration queries from a warm page; the server-side p50
+  drops from 317 ms to 231–254 ms in the cleaner runs (roughly 20–27%).
+- **Throughput did not increase further.** Runs varied from 249 to 294 req/s,
+  overlapping the 286–292 req/s before range. This box is a 2-vCPU Docker
+  Desktop host sharing CPU with k6, uvicorn, Docker, and desktop applications;
+  repeated back-to-back runs degrade visibly (one 30 s run fell to 202 req/s and
+  a 29.8 s client-side maximum). The cache replaces one cheap indexed Postgres
+  query with two Redis round trips, so wall-clock wins show up as server
+  latency, not as client throughput when the CPU is the bottleneck.
+- The spec's expected "throughput increases further" did not hold on this host
+  and is recorded as such rather than claiming a win.
+- Read correctness is unchanged: all Phase 02–04 feed tests (hybrid merge,
+  celebrity visibility, keyset pagination, soft deletes) pass with the cache in
+  front of hydration.
+
+### Phase 06+ — pending

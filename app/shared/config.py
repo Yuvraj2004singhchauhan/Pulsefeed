@@ -25,7 +25,9 @@ class Settings(BaseSettings):
     db_command_timeout: float = 30.0
 
     redis_url: str = "redis://localhost:6379/0"
-    redis_max_connections: int = 50
+    # One connection per in-flight request is the worst case; Phase 05 tests
+    # fire 200 concurrent feed reads at a cold cache.
+    redis_max_connections: int = 200
 
     # Phase 03: fanout-on-write.
     post_stream: str = "stream:post_created"
@@ -42,6 +44,9 @@ class Settings(BaseSettings):
     # Phase 04: hybrid cutover. Authors at or above this follower count are not
     # pre-pushed to follower timelines; followers merge their posts at read time.
     fanout_threshold: int = 10_000
+
+    # Phase 05: hydrated post/author payloads live in Redis for this long.
+    cache_ttl_seconds: int = 5 * 60
 
     jwt_secret: str = "dev-insecure-change-me"
     jwt_algorithm: str = "HS256"
