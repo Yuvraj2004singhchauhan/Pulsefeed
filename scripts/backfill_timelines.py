@@ -7,7 +7,9 @@ Phase 03 fans out new posts through the stream, but the rows created by
 writes (``author_posts:<author>`` and ``timeline:<follower>``, trimmed to the
 configured length) with a bulk pass: the follow graph is read once, ordered by
 ``followee_id``, and every follower gets one grouped ``ZADD`` plus one trim per
-batch of posts. Existing keys are dropped first by default.
+batch of posts. Authors over ``fanout_threshold`` are skipped, exactly like the
+worker, so their posts are merged at read time. Existing keys are dropped first
+by default.
 """
 
 from __future__ import annotations
@@ -89,6 +91,15 @@ async def backfill(database_url: str, reset: bool) -> None:
             await pipe.execute()
         print(f"authors     {len(by_author):>9,} author_posts keys from {len(posts):,} posts")
 
+        celebrities = {
+            row["id"]
+            for row in await pool.fetch(
+                "SELECT id FROM users WHERE follower_count >= $1",
+                settings.fanout_threshold,
+            )
+        }
+        skipped = 0
+
         # one pass over the follow graph, ordered by followee so each follower
         # gets a single grouped ZADD per author
         last_followee = ""
@@ -111,6 +122,9 @@ async def backfill(database_url: str, reset: bool) -> None:
             if not rows:
                 break
             for row in rows:
+                if row["followee_id"] in celebrities:
+                    skipped += 1
+                    continue
                 author_posts = by_author.get(row["followee_id"])
                 if not author_posts:
                     continue
@@ -138,7 +152,8 @@ async def backfill(database_url: str, reset: bool) -> None:
 
     print(
         f"backfilled  {len(posts):,} posts, {done:,} edges -> {timelines:,} timeline writes "
-        f"(trim {max_length}) in {time.perf_counter() - started:.1f}s"
+        f"(trim {max_length}, {skipped:,} celebrity edges merged on read) "
+        f"in {time.perf_counter() - started:.1f}s"
     )
 
 

@@ -1,14 +1,22 @@
-"""Redis-backed timeline feed (Phase 03).
+"""Hybrid timeline feed (Phase 04).
 
-``GET /feed`` no longer joins the follow graph. The fanout worker has already
-pushed every new post id into ``timeline:<viewer_id>``; here we read the newest
-``limit + 1`` ids from that sorted set and hydrate them with a single Postgres
-query (``WHERE id = ANY($1)``). Page boundaries are keyset positions in the
-sorted set (score = ULID millisecond timestamp, member = post id), so no page
-ever shifts under concurrent writes.
+Ordinary posts are pre-pushed into ``timeline:<viewer_id>`` by the fanout worker.
+Celebrity posts (authors at or above ``fanout_threshold`` followers) are never
+pushed: the worker only keeps them in ``author_posts:<author_id>``. ``GET /feed``
+therefore reads the viewer's pre-pushed ids, fetches the newest ids of every
+celebrity the viewer follows, and merges all the sorted id lists in memory with
+``heapq.merge``. The result is deduplicated and sliced before one batch hydration
+query, so a page still costs one Postgres query for the posts plus one for the
+viewer's celebrity followees.
+
+Page boundaries remain keyset positions in the sorted sets (score = ULID
+millisecond timestamp, member = post id), so no page ever shifts under concurrent
+writes.
 """
 
 from __future__ import annotations
+
+import heapq
 
 import asyncpg
 import redis.asyncio as redis
@@ -16,7 +24,8 @@ from fastapi import APIRouter, Depends, Query, Response
 
 from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import FeedAuthor, FeedItem, FeedPage
-from app.fanout_worker.worker import timeline_key
+from app.fanout_worker.worker import author_key, timeline_key
+from app.shared.config import get_settings
 from app.shared.ulid_gen import ulid_timestamp_ms
 
 router = APIRouter(prefix="/feed", tags=["feed"])
@@ -30,6 +39,16 @@ SELECT p.id, p.author_id, p.body, p.created_at,
   JOIN users u ON u.id = p.author_id
  WHERE p.id = ANY($1::text[])
    AND p.deleted_at IS NULL
+"""
+
+# The viewer's celebrity followees: their posts are merged at read time.
+CELEBRITY_FOLLOWEES_SQL = """
+SELECT u.id
+  FROM follows f
+  JOIN users u ON u.id = f.followee_id
+ WHERE f.follower_id = $1
+   AND u.follower_count >= $2
+ ORDER BY u.id
 """
 
 
@@ -64,6 +83,53 @@ async def _timeline_ids(
     return collected
 
 
+async def _celebrity_followees(pool: asyncpg.Pool, viewer_id: str) -> list[str]:
+    """Ids of the accounts the viewer follows that are over the fanout cutoff."""
+    rows = await pool.fetch(
+        CELEBRITY_FOLLOWEES_SQL, viewer_id, get_settings().fanout_threshold
+    )
+    return [row["id"] for row in rows]
+
+
+async def _celebrity_ids(
+    kv: redis.Redis, celebrity_ids: list[str], limit: int, cursor: str | None
+) -> list[list[str]]:
+    """Read up to ``limit + 1`` newest ids from every celebrity's author key."""
+    if not celebrity_ids:
+        return []
+
+    pipe = kv.pipeline(transaction=False)
+    for celebrity_id in celebrity_ids:
+        key = author_key(celebrity_id)
+        if cursor is None:
+            pipe.zrevrange(key, 0, limit)
+        else:
+            # Window may include same-millisecond ids at or newer than the
+            # cursor; the merge below drops anything not strictly older.
+            pipe.zrevrangebyscore(
+                key, ulid_timestamp_ms(cursor), "-inf", start=0, num=limit + 1
+            )
+    return await pipe.execute()
+
+
+def _merge_ids(
+    sources: list[list[str]], cursor: str | None, limit: int
+) -> list[str]:
+    """Merge descending id lists, deduplicate, and take ``limit + 1`` ids."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for post_id in heapq.merge(*sources, reverse=True):
+        if cursor is not None and post_id >= cursor:
+            continue
+        if post_id in seen:
+            continue
+        seen.add(post_id)
+        merged.append(post_id)
+        if len(merged) > limit:
+            break
+    return merged
+
+
 @router.get("", response_model=FeedPage)
 async def get_feed(
     response: Response,
@@ -73,8 +139,11 @@ async def get_feed(
     pool: asyncpg.Pool = Depends(get_db),
     kv: redis.Redis = Depends(get_redis),
 ) -> FeedPage:
-    """Return the viewer's pre-computed timeline, newest first."""
-    post_ids = await _timeline_ids(kv, viewer_id, limit, cursor)
+    """Return the viewer's pre-computed timeline merged with celebrity posts."""
+    timeline_ids = await _timeline_ids(kv, viewer_id, limit, cursor)
+    celebrities = await _celebrity_followees(pool, viewer_id)
+    celebrity_ids = await _celebrity_ids(kv, celebrities, limit, cursor)
+    post_ids = _merge_ids([timeline_ids, *celebrity_ids], cursor, limit)
 
     rows = await pool.fetch(HYDRATE_SQL, post_ids[:limit]) if post_ids else []
     by_id = {row["id"]: row for row in rows}
@@ -82,7 +151,7 @@ async def get_feed(
     items: list[FeedItem] = []
     for post_id in post_ids[:limit]:
         row = by_id.get(post_id)
-        if row is None:  # soft-deleted since it was fanned out
+        if row is None:  # soft-deleted since it was written
             continue
         items.append(
             FeedItem(

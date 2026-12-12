@@ -153,6 +153,30 @@ async def test_pending_entry_is_reclaimed_and_acked_after_a_crash(
     assert (await kv.xpending(stream, group))["pending"] == 0
 
 
+async def test_celebrity_fanout_writes_only_the_author_key(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
+    author = await create_user(client, "author")
+    viewer = await create_user(client, "viewer")
+    await client.post(f"/users/{author['id']}/follow", json={"follower_id": viewer["id"]})
+    await db.execute(
+        "UPDATE users SET follower_count = $1 WHERE id = $2",
+        get_settings().fanout_threshold,
+        author["id"],
+    )
+    post = await create_post(client, author)
+
+    assert await drain_once(db, kv) == 1
+
+    # Phase 04 cutover: zero follower writes, the post is merged at read time.
+    assert await kv.zcard(timeline_key(viewer["id"])) == 0
+    assert await kv.zscore(
+        author_key(author["id"]), post["id"]
+    ) == float(ulid_timestamp_ms(post["id"]))
+    pending = await kv.xpending(get_settings().post_stream, get_settings().fanout_group)
+    assert pending["pending"] == 0
+
+
 async def test_malformed_entry_is_rejected(
     client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
 ) -> None:

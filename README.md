@@ -61,12 +61,14 @@ make up        # Postgres 16 + Redis 7, waits for both healthchecks
 make migrate   # applies migrations/*.sql
 make seed      # bulk-load 100k users, 1M follows, their posts
 make run-api   # uvicorn on http://localhost:8000 (reload)
+make viral     # k6 celebrity post + concurrent feed reads
 make test      # pytest
 make down
 ```
 
 Configuration comes from environment variables or `.env` (see `app/shared/config.py`):
-`DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`, `JWT_SECRET`. The local `.env` pins:
+`DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`, `JWT_SECRET`, `FANOUT_THRESHOLD`
+(default `10000`). The local `.env` pins:
 
 ```dotenv
 DATABASE_URL=postgresql://postgres:postgres@localhost:5433/pulsefeed
@@ -408,4 +410,98 @@ The win this phase was designed for would need a heavier read path — viewers
 following many high-volume accounts, or Postgres under concurrent write load.
 That is what Phase 04's celebrity case will separately measure.
 
-### Phase 04+ — pending
+### Phase 04 — Hybrid Cutover (Solving the Celebrity Bottleneck) ✅
+
+`FANOUT_THRESHOLD` (default **10,000** followers) is now shared by the API and
+the worker through `app/shared/config.py`. Authors at or above the cutoff are
+celebrities:
+
+- `app/fanout_worker/worker.py` writes only `author_posts:<author_id>` for a
+  celebrity post and returns without touching any follower timeline, so the
+  fanout costs **0 follower writes**. Ordinary authors are still paged and
+  pre-pushed exactly as in Phase 03.
+- `GET /feed` performs hybrid read-time merging in `app/api_server/feed.py`: it
+  reads the viewer's pre-pushed ids, looks up the celebrity accounts the viewer
+  follows, pipelines one `ZREVRANGE`/`ZREVRANGEBYSCORE` per `author_posts` key,
+  then merges every descending id list with `heapq.merge(other, reverse=True)`.
+  The merged list is deduplicated, sliced to `limit + 1` for pagination, and
+  hydrated with the same single `WHERE id = ANY($1::text[])` query.
+- A pre-Phase-04 timeline that still contains a celebrity post is handled by the
+  deduplication step, and soft-deleted posts remain filtered during hydration.
+- `scripts/backfill_timelines.py` applies the same rule, so rebuilt timelines
+  match what the worker would produce.
+
+Feed responses still carry `X-Feed-Source: redis`. `X-DB-Queries` is now `2`
+for a feed page: one indexed lookup of the viewer's celebrity followees plus one
+batch hydration query. Soft-deleted/unknown ids are still dropped.
+
+New load test: `loadtest/viral.js` (`make viral`) publishes a post from the
+seeded celebrity while 100 VUs paginate follower feeds, and polls the **last
+follower in the worker's ascending paging order** until the post appears. That
+end-to-end delay is the fanout stall. `scripts/export_viewers.py` now also emits
+`loadtest/celebrity.json` (celebrity id, a 100-follower sample, and that last
+follower).
+
+Verification — `make test` (35 tests; new coverage for zero-follower-write
+celebrity fanout, hybrid merge ordering, and legacy-push deduplication):
+
+```text
+$ make test
+...................................                                      [100%]
+35 passed in 8.17s
+```
+
+Verification — hybrid backfill of the seeded dataset:
+
+```text
+$ make backfill
+reset         100,000 keys matching timeline:*
+reset           1,000 keys matching author_posts:*
+authors       100,001 author_posts keys from 100,022 posts
+follows     1,000,000 edges ->   537,808 timeline writes in  24.8s
+backfilled  100,022 posts, 1,000,000 edges -> 537,808 timeline writes
+            (trim 500, 462,192 celebrity edges merged on read) in 24.8s
+```
+
+Verification — celebrity fanout is under 5 ms in isolation with zero follower
+writes (the first call after process start pays connection setup, 29 ms):
+
+```text
+run 2: 0 follower writes, 3.666 ms
+run 3: 0 follower writes, 3.228 ms
+run 4: 0 follower writes, 3.226 ms
+run 5: 0 follower writes, 2.665 ms
+...
+```
+
+Under the 100-VU k6 load the worker's own `duration_ms` was 7.2–13.1 ms because
+k6, uvicorn and the worker share this 2-vCPU host; it still wrote zero follower
+timelines. A follower feed immediately returned the new post at the top.
+
+#### Benchmark: celebrity post, before vs after
+
+Both runs use the same seeded dataset and host (2-vCPU Docker Desktop), the same
+`loadtest/viral.js` (100 VUs x 30 s, one celebrity post), and poll the same last
+follower. **Before** temporarily disables the cutoff in both processes, i.e. the
+exact Phase 03 write fanout. **After** is the shipped 10,000 threshold.
+
+| Metric | Before (fanout-on-write) | After (hybrid read merge) |
+| --- | --- | --- |
+| Follower timelines written | 100,000 | **0** |
+| Worker fanout, isolated warm | 5,669 ms | **2.7–3.7 ms** |
+| Fanout stall, end-to-end (k6) | **5,895 ms** | **213 ms** |
+| Requests | 9,916 | 8,700 |
+| Throughput | 328.7 req/s | 286.8 req/s |
+| Failed requests | 0% | 0% |
+| p50 latency | 294.3 ms | 341.1 ms |
+| p99 latency | **612.6 ms** | **477.1 ms** |
+| Max latency | 1,329.1 ms | 1,031.6 ms |
+| Posts not visible before timeout | 0 | 0 |
+
+The cutover removes the 5.7 s write stall entirely. End-to-end visibility drops
+to 213 ms (one poll interval plus a feed round trip under load), the p99 improves
+from 612.6 ms to 477.1 ms, and throughput is 13% lower because every feed read now
+runs the extra celebrity-followee lookup. The threshold rationale and the full
+measurement are recorded in `docs/adr-001-threshold.md`.
+
+### Phase 05+ — pending

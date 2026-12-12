@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     follow_page_size: int = 1_000
     timeline_max_length: int = 500
 
+    # Phase 04: hybrid cutover. Authors at or above this follower count are not
+    # pre-pushed to follower timelines; followers merge their posts at read time.
+    fanout_threshold: int = 10_000
+
     jwt_secret: str = "dev-insecure-change-me"
     jwt_algorithm: str = "HS256"
     jwt_ttl_seconds: int = 60 * 60 * 24

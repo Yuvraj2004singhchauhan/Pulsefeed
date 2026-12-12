@@ -3,7 +3,7 @@ SHELL := /bin/bash
 COMPOSE := docker compose
 K6 ?= k6
 
-.PHONY: up down logs ps migrate seed psql run-api run-worker backfill viewers loadtest test
+.PHONY: up down logs ps migrate seed psql run-api run-worker backfill viewers loadtest viral test
 
 ## Start Postgres and Redis and block until both healthchecks pass.
 up:
@@ -48,6 +48,10 @@ viewers:
 ## k6 baseline: 100 VUs paginating through GET /feed.
 loadtest: viewers
 	$(K6) run loadtest/baseline.js
+
+## k6 viral: celebrity post while followers read GET /feed.
+viral: viewers
+	$(K6) run loadtest/viral.js
 
 test:
 	uv run pytest

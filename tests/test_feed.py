@@ -8,7 +8,9 @@ import pytest
 import redis.asyncio as redis
 from conftest import create_user
 
-from app.fanout_worker.worker import drain_once
+from app.fanout_worker.worker import author_key, drain_once, timeline_key
+from app.shared.config import get_settings
+from app.shared.ulid_gen import ulid_timestamp_ms
 
 
 async def follow(client: httpx.AsyncClient, follower: dict, followee: dict) -> None:
@@ -148,18 +150,109 @@ async def test_response_headers_are_always_present(
     assert "X-DB-Queries" in response.headers
 
 
-async def test_feed_reports_exactly_one_database_query(
+async def test_feed_reports_two_database_queries(
     client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
 ) -> None:
     viewer = await create_user(client, "viewer")
     author = await create_user(client, "author")
     await follow(client, viewer, author)
-    await post(client, author, "one query")
+    await post(client, author, "two queries")
     await fanout(db, kv)
 
     response = await client.get("/feed", params={"viewer_id": viewer["id"]})
 
-    assert response.headers["X-DB-Queries"] == "1"
+    # Phase 04: one query for celebrity followees, one batch hydration query.
+    assert response.headers["X-DB-Queries"] == "2"
+
+
+async def _make_celebrity(client: httpx.AsyncClient, db: asyncpg.Connection) -> dict:
+    """A user whose stored follower_count is at the fanout cutoff."""
+    celebrity = await create_user(client, "celebrity")
+    await db.execute(
+        "UPDATE users SET follower_count = $1 WHERE id = $2",
+        get_settings().fanout_threshold,
+        celebrity["id"],
+    )
+    return celebrity
+
+
+async def test_celebrity_posts_are_merged_into_the_feed_at_read_time(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
+    viewer = await create_user(client, "viewer")
+    author = await create_user(client, "author")
+    celebrity = await _make_celebrity(client, db)
+    await follow(client, viewer, author)
+    await follow(client, viewer, celebrity)
+
+    ordinary = await post(client, author, "ordinary post")
+    viral = await post(client, celebrity, "viral post")
+    await fanout(db, kv)
+
+    # The worker never pushed the celebrity post to the viewer's timeline.
+    assert await kv.zscore(timeline_key(viewer["id"]), viral["id"]) is None
+    assert await kv.zscore(timeline_key(viewer["id"]), ordinary["id"]) is not None
+    assert await kv.zscore(author_key(celebrity["id"]), viral["id"]) is not None
+
+    response = await client.get("/feed", params={"viewer_id": viewer["id"]})
+
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert {item["id"] for item in items} == {ordinary["id"], viral["id"]}
+    ids = [item["id"] for item in items]
+    assert ids == sorted(ids, reverse=True)
+    assert response.headers["X-Feed-Source"] == "redis"
+
+
+async def test_hybrid_feed_deduplicates_a_legacy_pushed_celebrity_post(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
+    viewer = await create_user(client, "viewer")
+    celebrity = await _make_celebrity(client, db)
+    await follow(client, viewer, celebrity)
+    viral = await post(client, celebrity, "already pushed")
+    await fanout(db, kv)
+
+    # Simulate a timeline built before the Phase 04 cutover: the celebrity post
+    # is pre-pushed *and* present in author_posts.
+    await kv.zadd(
+        timeline_key(viewer["id"]), {viral["id"]: ulid_timestamp_ms(viral["id"])}
+    )
+
+    response = await client.get("/feed", params={"viewer_id": viewer["id"]})
+
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == [viral["id"]]
+
+
+async def test_hybrid_feed_pagination_merges_celebrity_and_timeline_pages(
+    client: httpx.AsyncClient, db: asyncpg.Connection, kv: redis.Redis
+) -> None:
+    viewer = await create_user(client, "viewer")
+    author = await create_user(client, "author")
+    celebrity = await _make_celebrity(client, db)
+    await follow(client, viewer, author)
+    await follow(client, viewer, celebrity)
+
+    created = {(await post(client, author, f"ordinary {n}"))["id"] for n in range(4)}
+    created |= {(await post(client, celebrity, f"viral {n}"))["id"] for n in range(3)}
+    await fanout(db, kv)
+
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params = {"viewer_id": viewer["id"], "limit": 2}
+        if cursor:
+            params["cursor"] = cursor
+        page = (await client.get("/feed", params=params)).json()
+        seen.extend(item["id"] for item in page["items"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+
+    assert cursor is None, "pagination must terminate"
+    assert len(seen) == len(set(seen)), "a post must not appear on two pages"
+    assert set(seen) == created
 
 
 @pytest.mark.parametrize("limit", [0, 101])

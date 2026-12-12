@@ -6,6 +6,11 @@ pre-pushes it to every follower's ``timeline:<id>`` sorted set, then acknowledge
 the entry. A post is only ever read back from the timeline, so ``GET /feed``
 never touches the follow graph.
 
+Hybrid cutover (Phase 04): an author at or above ``fanout_threshold`` followers
+is a celebrity. Their posts are written only to ``author_posts:<id>`` and are
+merged into follower feeds at read time, so a viral post costs zero follower
+writes instead of 100,000 of them.
+
 Crash safety: a message is acknowledged only after all of its timeline writes
 have been flushed. If a worker dies mid-batch, another worker reclaims the entry
 with ``XAUTOCLAIM`` once it has been idle for ``fanout_claim_idle_ms`` and
@@ -19,6 +24,7 @@ import asyncio
 import os
 import signal
 import socket
+import time
 from typing import Any
 
 import asyncpg
@@ -65,10 +71,14 @@ async def fanout_post(
 ) -> int:
     """Write one post to the author's own key and every follower timeline.
 
-    Followers are paged in ``follow_page_size`` batches ordered by
-    ``follower_id`` so a celebrity fanout never loads the whole follower list.
-    Each batch is one pipeline of ``ZADD`` + ``ZREMRANGEBYRANK`` per follower,
-    trimming every timeline to the newest ``max_length`` posts.
+    Ordinary authors are fanned out on write: followers are paged in
+    ``follow_page_size`` batches ordered by ``follower_id`` and each batch is one
+    pipeline of ``ZADD`` + ``ZREMRANGEBYRANK`` per follower, trimming every
+    timeline to the newest ``max_length`` posts.
+
+    A celebrity (``follower_count >= fanout_threshold``) is fanned out on read:
+    only ``author_posts:<author_id>`` is written, so this costs 0 follower
+    writes and ``GET /feed`` merges the post into follower timelines.
 
     Returns the number of follower timelines written.
     """
@@ -77,6 +87,12 @@ async def fanout_post(
     score = ulid_timestamp_ms(post_id)
 
     await kv.zadd(author_key(author_id), {post_id: score})
+
+    follower_count = await db.fetchval(
+        "SELECT follower_count FROM users WHERE id = $1", author_id
+    )
+    if follower_count is not None and follower_count >= settings.fanout_threshold:
+        return 0
 
     last_follower = ""
     written = 0
@@ -122,6 +138,7 @@ async def process_entry(
     if not post_id or not author_id:
         raise ValueError(f"stream entry {entry_id} is missing post_id/author_id: {fields!r}")
 
+    started = time.perf_counter()
     written = await fanout_post(db, kv, str(post_id), str(author_id))
     logger.info(
         "fanned out post",
@@ -130,6 +147,7 @@ async def process_entry(
             "post_id": str(post_id),
             "author_id": str(author_id),
             "timelines": written,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
         },
     )
     return written
