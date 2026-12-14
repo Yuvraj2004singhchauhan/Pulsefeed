@@ -6,10 +6,12 @@ import asyncpg
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from app.api_server.auth import optional_user_id
 from app.api_server.cache import post_key, user_key
 from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import CreatePostRequest, PostOut
 from app.shared.config import get_settings
+from app.shared.ratelimit import rate_limit
 from app.shared.ulid_gen import new_ulid
 
 router = APIRouter(prefix="/posts", tags=["posts"])
@@ -17,13 +19,29 @@ router = APIRouter(prefix="/posts", tags=["posts"])
 POST_COLUMNS = "id, author_id, body, deleted_at, created_at"
 
 
-@router.post("", response_model=PostOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=PostOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit)],
+)
 async def create_post(
     payload: CreatePostRequest,
     pool: asyncpg.Pool = Depends(get_db),
     kv: redis.Redis = Depends(get_redis),
+    user_id: str | None = Depends(optional_user_id),
 ) -> PostOut:
-    """Insert a post with a ULID id and publish it for the fanout worker."""
+    """Insert a post with a ULID id and publish it for the fanout worker.
+
+    The author is taken from ``author_id`` (Phase 01 behaviour) or, when that is
+    omitted, from the Bearer token's user id.
+    """
+    author_id = payload.author_id or user_id
+    if author_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="author_id or a Bearer token is required",
+        )
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -33,13 +51,13 @@ async def create_post(
                 RETURNING {POST_COLUMNS}
                 """,
                 new_ulid(),
-                payload.author_id,
+                author_id,
                 payload.body,
             )
     except asyncpg.ForeignKeyViolationError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"unknown author id: {payload.author_id}",
+            detail=f"unknown author id: {author_id}",
         ) from exc
 
     # Committed before the event is published: the worker can only fan out a

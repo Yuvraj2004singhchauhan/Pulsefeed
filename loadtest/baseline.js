@@ -18,6 +18,10 @@ const VUS = Number(__ENV.VUS || 100);
 const DURATION = __ENV.DURATION || '30s';
 const PAGES = Number(__ENV.PAGES || 3);
 const LIMIT = Number(__ENV.LIMIT || 20);
+// Phase 06: skip the API rate limiter with `RL_BYPASS=<RATE_LIMIT_BYPASS_TOKEN>`
+// (or start the API with RATE_LIMIT_ENABLED=false).
+const BYPASS = __ENV.RL_BYPASS || '';
+const HEADERS = BYPASS ? { headers: { 'X-RateLimit-Bypass': BYPASS } } : {};
 
 const viewers = JSON.parse(open('./viewers.json'));
 if (!viewers.length) {
@@ -50,7 +54,7 @@ export default function () {
   let cursor = null;
   for (let page = 0; page < PAGES; page++) {
     const query = `viewer_id=${viewer}&limit=${LIMIT}` + (cursor ? `&cursor=${cursor}` : '');
-    const response = http.get(`${BASE_URL}/feed?${query}`);
+    const response = http.get(`${BASE_URL}/feed?${query}`, HEADERS);
 
     check(response, { 'feed returns 200': (r) => r.status === 200 });
     if (response.status !== 200) {

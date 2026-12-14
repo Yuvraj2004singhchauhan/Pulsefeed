@@ -48,9 +48,20 @@ class Settings(BaseSettings):
     # Phase 05: hydrated post/author payloads live in Redis for this long.
     cache_ttl_seconds: int = 5 * 60
 
-    jwt_secret: str = "dev-insecure-change-me"
+    # Set a random 32+ byte secret in production; HS256 wants at least 32 bytes.
+    jwt_secret: str = "dev-insecure-change-me-please-use-env-var"
     jwt_algorithm: str = "HS256"
     jwt_ttl_seconds: int = 60 * 60 * 24
+
+    # Phase 06: Lua token bucket on POST /posts and GET /feed. 1000 burst with
+    # 200 tokens/s is generous for the API but small enough to be a real limit;
+    # set RATE_LIMIT_ENABLED=false (or a bypass token) for k6 runs.
+    rate_limit_enabled: bool = True
+    rate_limit_capacity: int = 1000
+    rate_limit_refill_per_second: float = 200.0
+    rate_limit_cost: int = 1
+    # Non-empty: requests carrying this X-RateLimit-Bypass header skip the check.
+    rate_limit_bypass_token: str = ""
 
 
 @lru_cache

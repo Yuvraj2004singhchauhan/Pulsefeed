@@ -67,8 +67,10 @@ make down
 ```
 
 Configuration comes from environment variables or `.env` (see `app/shared/config.py`):
-`DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`, `JWT_SECRET`, `FANOUT_THRESHOLD`
-(default `10000`). The local `.env` pins:
+`DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`, `JWT_SECRET`, `JWT_TTL_SECONDS`,
+`FANOUT_THRESHOLD` (default `10000`), and the Phase 06 limits
+`RATE_LIMIT_ENABLED`, `RATE_LIMIT_CAPACITY`, `RATE_LIMIT_REFILL_PER_SECOND`,
+`RATE_LIMIT_BYPASS_TOKEN`. The local `.env` pins:
 
 ```dotenv
 DATABASE_URL=postgresql://postgres:postgres@localhost:5433/pulsefeed
@@ -583,4 +585,92 @@ What the numbers actually say:
   celebrity visibility, keyset pagination, soft deletes) pass with the cache in
   front of hydration.
 
-### Phase 06+ — pending
+### Phase 06 — Auth & Redis Lua Rate Limiting ✅
+
+**Auth** (`app/api_server/auth.py`, helpers in `app/shared/security.py`):
+
+- `POST /auth/register` (`handle`, `display_name`, `password`) hashes the
+  password with Argon2id, inserts the user, and returns
+  `{access_token, token_type, expires_in, user}`. A duplicate handle is `409`.
+- `POST /auth/login` verifies the password and returns the same token shape.
+  A wrong password and an unknown handle both answer `401` with the identical
+  body `invalid handle or password`.
+- Tokens are HS256 JWTs (`pyjwt`) with `sub` = user id, plus `handle`, `iat`,
+  `exp`. TTL and secret come from `jwt_ttl_seconds` / `jwt_secret`.
+- **Every** hash and verify runs as `await asyncio.to_thread(...)`. Argon2 is
+  CPU- and memory-hard and would otherwise stall the event loop for every
+  login; `tests/test_auth.py` proves the loop keeps turning.
+- An unknown handle still runs one full Argon2 verification against a
+  pre-computed dummy hash, so login timing cannot reveal which handles exist.
+  Accounts without a stored hash (Phase 01 users) take the same path.
+- Backward compatible: `POST /posts` takes `author_id` from the body **or** from
+  the token, and `GET /feed` takes `viewer_id` **or** the token. Sending both,
+  or only the old explicit id, behaves exactly as before, so the Phase 02–05
+  tests and `loadtest/*.js` scripts still pass.
+
+**Rate limiting** (`app/shared/ratelimit.py`): a token bucket in one Redis hash
+per identity, refilled and charged inside a single Lua script registered with
+`register_script` (first call `EVALSHA`-misses once, then runs by SHA):
+
+```lua
+local now = redis.call('TIME')                     -- one clock for all API processes
+local stored = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+-- refill: tokens = min(capacity, tokens + elapsed * refill / 1000)
+-- charge:  if tokens >= cost then tokens = tokens - cost; allowed = 1
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'ts', now_ms)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return {allowed, math.floor(tokens), retry_ms}
+```
+
+Redis runs the read-modify-write atomically, so concurrent requests cannot
+overspend the bucket. The limiter is a FastAPI dependency on `POST /posts` and
+`GET /feed` (`dependencies=[Depends(rate_limit)]`). When the bucket is empty the
+request fails with `429 Too Many Requests`, `Retry-After` in whole seconds, and
+`X-DB-Queries: 0` — the handler never runs.
+
+Bucket identity is the Bearer user id, else the `viewer_id` query parameter,
+else the client IP. That gives each viewer its own bucket in the k6 feed tests.
+Defaults are `RATE_LIMIT_CAPACITY=1000` (burst) and
+`RATE_LIMIT_REFILL_PER_SECOND=200`. Load tests can bypass the limiter either by
+starting the API with `RATE_LIMIT_ENABLED=false`, or by setting
+`RATE_LIMIT_BYPASS_TOKEN` and passing `RL_BYPASS=<token>` to k6 (both scripts
+send it as `X-RateLimit-Bypass`).
+
+Verification — `uv run pytest -q` (59 tests; new files `tests/test_auth.py` and
+`tests/test_ratelimit.py`):
+
+```text
+$ uv run pytest -q
+...........................................................              [100%]
+59 passed in 17.91s
+```
+
+The required concurrency test fires 100 parallel `GET /feed` requests against a
+20-token bucket (capacity 20, refill 0.001/s so nothing refills mid-burst):
+
+```text
+tests/test_ratelimit.py::test_hundred_concurrent_requests_leave_twenty_tokens
+assert codes[200] == 20   # exactly 20 allowed
+assert codes[429] == 80   # exactly 80 rejected, every one with Retry-After >= 1
+```
+
+The event-loop test measures a heartbeat task while 8 logins hash and verify at
+the same time, and asserts the longest loop gap stays below half of one Argon2
+verification.
+
+Live check through `uvicorn` on the seeded database, started with
+`RATE_LIMIT_CAPACITY=20 RATE_LIMIT_REFILL_PER_SECOND=0.001`:
+
+```text
+register 201 user 01M9TKAGT8KGW7PSPFCYC1XQBP token chars 220
+login 200 wrong password 401 unknown handle 401
+feed with token 200 post with token 201 True
+25 parallel feed reads -> {200: 20, 429: 5}
+retry-after samples ['1000']
+```
+
+20 of the 25 requests passed, the other 5 got `429` with a `Retry-After` header
+(1000 s, which is what a 0.001 token/s refill implies). The check user and its
+post were removed afterwards, so the seeded dataset is unchanged.
+
+### Phase 07 — pending

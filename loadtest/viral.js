@@ -23,6 +23,10 @@ const PAGES = Number(__ENV.PAGES || 3);
 const LIMIT = Number(__ENV.LIMIT || 20);
 const POLL_INTERVAL_MS = Number(__ENV.POLL_INTERVAL_MS || 10);
 const POLL_TIMEOUT_MS = Number(__ENV.POLL_TIMEOUT_MS || 15000);
+// Phase 06: skip the API rate limiter with `RL_BYPASS=<RATE_LIMIT_BYPASS_TOKEN>`
+// (or start the API with RATE_LIMIT_ENABLED=false).
+const BYPASS = __ENV.RL_BYPASS || '';
+const HEADERS = BYPASS ? { 'X-RateLimit-Bypass': BYPASS } : {};
 
 const celebrity = JSON.parse(open('./celebrity.json'));
 if (!celebrity.celebrity_id || !celebrity.followers || !celebrity.followers.length) {
@@ -63,7 +67,7 @@ export function viralPost() {
     body: `viral post ${__ITER + 1}`,
   });
   const created = http.post(`${BASE_URL}/posts`, body, {
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(BYPASS ? { 'X-RateLimit-Bypass': BYPASS } : {}) },
   });
   check(created, { 'post created': (r) => r.status === 201 });
   if (created.status !== 201) {
@@ -77,7 +81,7 @@ export function viralPost() {
   const started = Date.now();
 
   while (Date.now() - started < POLL_TIMEOUT_MS) {
-    const feed = http.get(`${BASE_URL}/feed?viewer_id=${follower}&limit=${LIMIT}`);
+    const feed = http.get(`${BASE_URL}/feed?viewer_id=${follower}&limit=${LIMIT}`, HEADERS);
     if (feed.status === 200) {
       const visible = feed.json('items').some((item) => item.id === postId);
       if (visible) {
@@ -95,7 +99,7 @@ export function feedRead() {
   let cursor = null;
   for (let page = 0; page < PAGES; page++) {
     const query = `viewer_id=${viewer}&limit=${LIMIT}` + (cursor ? `&cursor=${cursor}` : '');
-    const response = http.get(`${BASE_URL}/feed?${query}`);
+    const response = http.get(`${BASE_URL}/feed?${query}`, HEADERS);
     check(response, { 'feed returns 200': (r) => r.status === 200 });
     if (response.status !== 200) {
       return;

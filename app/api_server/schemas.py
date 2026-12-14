@@ -35,7 +35,8 @@ class FollowState(BaseModel):
 
 
 class CreatePostRequest(BaseModel):
-    author_id: str
+    # Phase 06: the author may come from a Bearer token instead of the body.
+    author_id: str | None = None
     body: str = Field(min_length=1, max_length=5000)
 
 
@@ -64,3 +65,21 @@ class FeedItem(BaseModel):
 class FeedPage(BaseModel):
     items: list[FeedItem]
     next_cursor: str | None = None
+
+
+class RegisterRequest(BaseModel):
+    handle: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    handle: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserOut

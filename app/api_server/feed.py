@@ -26,13 +26,15 @@ import heapq
 
 import asyncpg
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
+from app.api_server.auth import optional_user_id
 from app.api_server.cache import hydrate_posts, hydrate_users
 from app.api_server.deps import get_db, get_redis
 from app.api_server.schemas import FeedAuthor, FeedItem, FeedPage
 from app.fanout_worker.worker import author_key, timeline_key
 from app.shared.config import get_settings
+from app.shared.ratelimit import rate_limit
 from app.shared.ulid_gen import ulid_timestamp_ms
 
 router = APIRouter(prefix="/feed", tags=["feed"])
@@ -126,16 +128,30 @@ def _merge_ids(
     return merged
 
 
-@router.get("", response_model=FeedPage)
+@router.get("", response_model=FeedPage, dependencies=[Depends(rate_limit)])
 async def get_feed(
     response: Response,
-    viewer_id: str = Query(description="Viewer whose timeline is read"),
+    viewer_id: str | None = Query(
+        default=None, description="Viewer whose timeline is read"
+    ),
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, description="Last post id of the previous page"),
     pool: asyncpg.Pool = Depends(get_db),
     kv: redis.Redis = Depends(get_redis),
+    user_id: str | None = Depends(optional_user_id),
 ) -> FeedPage:
-    """Return the viewer's pre-computed timeline merged with celebrity posts."""
+    """Return the viewer's pre-computed timeline merged with celebrity posts.
+
+    ``viewer_id`` stays the explicit Phase 02 way to pick the viewer. A Bearer
+    token is an alternative: when it is present and ``viewer_id`` is not, the
+    token's user id is the viewer.
+    """
+    viewer_id = viewer_id or user_id
+    if viewer_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="viewer_id or a Bearer token is required",
+        )
     # The viewer's timeline and celebrity followees are independent: overlap them.
     timeline_ids, celebrities = await asyncio.gather(
         _timeline_ids(kv, viewer_id, limit, cursor),
