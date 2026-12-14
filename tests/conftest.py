@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,6 +21,7 @@ import pytest_asyncio
 import redis.asyncio as redis
 
 from app.api_server.main import create_app
+from app.shared import kv as kv_module
 from app.shared.config import get_settings
 from app.shared.db import close_pool, init_pool
 from app.shared.kv import close_kv, get_kv, init_kv
@@ -106,6 +108,89 @@ async def client(db: asyncpg.Connection) -> httpx.AsyncClient:
 async def kv(client: httpx.AsyncClient) -> redis.Redis:
     """The flushed test Redis client (created by the ``client`` fixture)."""
     return get_kv()
+
+
+class FlakyRedis:
+    """Delegating Redis stand-in that can simulate an outage.
+
+    Swap it into ``app.shared.kv._client`` with the ``flaky_redis`` fixture;
+    ``down`` makes every command raise ``redis.ConnectionError`` the way a
+    stopped container does.
+    """
+
+    def __init__(self, inner: redis.Redis) -> None:
+        self.inner = inner
+        self.down = False
+        # All commands, and the subset the feed read path uses (timelines and
+        # the payload cache), so a test can prove the breaker skipped Redis.
+        self.calls = 0
+        self.feed_reads = 0
+
+    def _guard(self, *, feed_read: bool = False) -> None:
+        self.calls += 1
+        if feed_read:
+            self.feed_reads += 1
+        if self.down:
+            raise redis.ConnectionError("simulated redis outage")
+
+    async def zrevrange(self, *args, **kwargs):
+        self._guard(feed_read=True)
+        return await self.inner.zrevrange(*args, **kwargs)
+
+    async def zrevrangebyscore(self, *args, **kwargs):
+        self._guard(feed_read=True)
+        return await self.inner.zrevrangebyscore(*args, **kwargs)
+
+    async def mget(self, *args, **kwargs):
+        self._guard(feed_read=True)
+        return await self.inner.mget(*args, **kwargs)
+
+    async def xadd(self, *args, **kwargs):
+        self._guard()
+        return await self.inner.xadd(*args, **kwargs)
+
+    async def delete(self, *args, **kwargs):
+        self._guard()
+        return await self.inner.delete(*args, **kwargs)
+
+    async def ping(self, *args, **kwargs):
+        self._guard()
+        return await self.inner.ping(*args, **kwargs)
+
+    def pipeline(self, *args, **kwargs):
+        self._guard(feed_read=True)
+        return self.inner.pipeline(*args, **kwargs)
+
+    def register_script(self, script: str):
+        self._guard()
+        inner = self.inner.register_script(script)
+
+        async def call(*args, **kwargs):
+            self._guard()
+            return await inner(*args, **kwargs)
+
+        return call
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+@pytest.fixture(autouse=True)
+def isolated_circuit_breaker() -> Iterator[None]:
+    """Every test starts and ends with a closed feed breaker."""
+    from app.api_server.feed import redis_breaker
+
+    redis_breaker.reset()
+    yield
+    redis_breaker.reset()
+
+
+@pytest_asyncio.fixture
+async def flaky_redis(kv: redis.Redis, monkeypatch: pytest.MonkeyPatch) -> FlakyRedis:
+    """A Redis client for the feed that can be switched off mid-test."""
+    proxy = FlakyRedis(kv)
+    monkeypatch.setattr(kv_module, "_client", proxy)
+    return proxy
 
 
 async def create_user(

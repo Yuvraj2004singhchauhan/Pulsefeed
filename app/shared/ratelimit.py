@@ -21,9 +21,13 @@ from dataclasses import dataclass
 import redis.asyncio as redis
 from fastapi import HTTPException, Request, status
 
+from app.shared.circuit_breaker import is_transport_error
 from app.shared.config import get_settings
 from app.shared.kv import get_kv
+from app.shared.logger import get_logger
 from app.shared.security import token_subject
+
+logger = get_logger(__name__)
 
 # KEYS[1] bucket hash, ARGV[1] capacity, ARGV[2] refill per second, ARGV[3] cost.
 # Redis' own clock is the time source, so every API process refills the same
@@ -151,7 +155,18 @@ async def rate_limit(request: Request) -> None:
         settings.rate_limit_refill_per_second,
         cost=settings.rate_limit_cost,
     )
-    result = await limiter.acquire(get_kv(), request_identity(request))
+    try:
+        result = await limiter.acquire(get_kv(), request_identity(request))
+    except Exception as exc:
+        # Phase 07: an outage of the rate-limit store must not take the API
+        # down. Postgres still serves the request; only limiting is skipped.
+        if not is_transport_error(exc):
+            raise
+        logger.warning(
+            "rate limiter unavailable; allowing request",
+            extra={"error": type(exc).__name__},
+        )
+        return
     if not result.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

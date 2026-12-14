@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     # One connection per in-flight request is the worst case; Phase 05 tests
     # fire 200 concurrent feed reads at a cold cache.
     redis_max_connections: int = 200
+    # A stopped or paused Redis must surface as an error quickly so the Phase 07
+    # breaker can open and GET /feed can fall back; no request may hang.
+    redis_socket_timeout: float = 1.0
+    redis_socket_connect_timeout: float = 1.0
 
     # Phase 03: fanout-on-write.
     post_stream: str = "stream:post_created"
@@ -62,6 +66,13 @@ class Settings(BaseSettings):
     rate_limit_cost: int = 1
     # Non-empty: requests carrying this X-RateLimit-Bypass header skip the check.
     rate_limit_bypass_token: str = ""
+
+    # Phase 07: circuit breaker around the Redis read path in GET /feed.
+    circuit_breaker_failure_threshold: int = 3
+    circuit_breaker_window_seconds: float = 10.0
+    circuit_breaker_cooldown_seconds: float = 15.0
+    # /readyz gives each store this long to answer before reporting 503.
+    readiness_timeout_seconds: float = 2.0
 
 
 @lru_cache

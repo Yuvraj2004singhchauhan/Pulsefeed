@@ -18,35 +18,65 @@ Target threshold under study: **10,000 followers**.
 | IDs | `python-ulid` (time-sortable) |
 | Load testing | `k6` |
 
-## Architecture (target)
+## Architecture
 
 ```text
-             ┌──────────────┐   POST /posts    ┌─────────────────────┐
-  clients ──▶│  api_server  │─────────────────▶│  Redis Streams      │
-             │  (FastAPI)   │   XADD           │  feed:fanout        │
-             └──────┬───────┘                  └──────────┬──────────┘
-                    │ read feed                           │ XREADGROUP
-                    ▼                                     ▼
-             ┌──────────────┐                  ┌─────────────────────┐
-             │ Redis ZSETs  │◀──── ZADD ───────│  fanout_worker      │
-             │ timeline:*   │                  │  (pipelined writer) │
-             └──────┬───────┘                  └──────────┬──────────┘
-                    │                                     │ follow graph
-                    └──────────────┬──────────────────────┘
-                                   ▼
-                          ┌─────────────────┐
-                          │  PostgreSQL 16  │
-                          │ users / follows │
-                          └─────────────────┘
+   clients
+      │ HTTP
+      ▼
+┌───────────────────────────────────────────────────────────────┐
+│ api_server (FastAPI + uvicorn)                                │
+│                                                               │
+│  POST /posts ── Lua token bucket ──┐                          │
+│  POST /auth/*  (Argon2 + JWT)      │                          │
+│  GET /feed ── circuit breaker ─────┘──▶ Redis reads           │
+│      │       CLOSED / OPEN / HALF_OPEN                        │
+│      │  3 errors in 10 s → OPEN for 15 s                      │
+│      │                                                        │
+│      └── X-Feed-Source: postgres-fallback ──▶ PostgreSQL JOIN │
+│      └── X-Feed-Source: redis (breaker closed)                │
+│                                                               │
+│  /healthz (liveness)     /readyz (Postgres + Redis)           │
+└───────────┬───────────────────────────────────┬───────────────┘
+            │ XADD                              │ read/write
+            ▼                                   ▼
+┌─────────────────────┐            ┌───────────────────────────┐
+│ Redis Streams       │            │ Redis 7                   │
+│ stream:post_created │            │ timeline:<viewer>         │
+└──────────┬──────────┘            │ author_posts:<author>     │
+           │ XREADGROUP            │ post:<id> / user:<id>     │
+           ▼                       └───────────▲───────────────┘
+┌─────────────────────┐                        │ ZADD (pipelined)
+│ fanout_worker       │────────────────────────┘
+│ XACK, XAUTOCLAIM    │
+└──────────┬──────────┘
+           │ follows (1M edges)
+           ▼
+┌───────────────────────────────────────────────────────────────┐
+│ PostgreSQL 16: users / follows / posts                        │
+└───────────────────────────────────────────────────────────────┘
 ```
 
-Fanout-on-write for ordinary authors, fanout-on-read (merge celebrity posts at read time)
-once `follower_count` crosses the measured cutoff.
+Fanout-on-write for ordinary authors, fanout-on-read (merge celebrity posts at read
+time) once `follower_count` crosses the measured 10,000-follower cutoff. When Redis
+is unavailable, `GET /feed` serves the same pages from the Phase 02 keyset JOIN and
+says so with `X-Feed-Source: postgres-fallback`.
+
+### Request paths
+
+| Request | Fast path | Degraded path |
+| --- | --- | --- |
+| `GET /feed` | Redis timeline + celebrity merge + payload cache, then one Postgres hydration | Phase 02 keyset JOIN, one Postgres query, header `X-Feed-Source: postgres-fallback` |
+| `POST /posts` | Postgres insert, then `XADD` to the stream (worker fans out) | Post is written; fanout waits for the worker/stream to return |
+| `GET /healthz` | process only, no I/O | always 200 while the event loop runs |
+| `GET /readyz` | `SELECT 1` + `PING` | 503 naming the unreachable store |
 
 ## Layout
 
 ```text
-app/            api_server/, fanout_worker/, shared/ (config, db, kv, ulid_gen, logger)
+app/            api_server/ (feed, cache, auth, health), fanout_worker/,
+                shared/ (config, db, kv, ulid_gen, logger, singleflight,
+                         ratelimit, circuit_breaker, security)
 migrations/     001_init.sql
 scripts/        migrate.py, seed.py, export_viewers.py
 tests/          pytest integration suite (own pulsefeed_test database)
@@ -66,11 +96,29 @@ make test      # pytest
 make down
 ```
 
+First requests after a fresh start:
+
+```bash
+curl -s localhost:8000/healthz                       # {"status":"ok"}
+curl -s localhost:8000/readyz                        # both stores must answer
+curl -s -X POST localhost:8000/auth/register \
+  -H 'content-type: application/json' \
+  -d '{"handle":"ada","display_name":"Ada","password":"correct horse battery"}'
+curl -s 'localhost:8000/feed?viewer_id=<seeded-id>&limit=20' -D - -o /dev/null | grep -i x-feed-source
+```
+
+`make loadtest` needs `loadtest/viewers.json` (`make viewers`) and `make viral` needs
+`loadtest/celebrity.json`; both are generated from the seeded database. Start the
+fanout worker (`make run-worker`) if you want new posts to reach timelines.
+
 Configuration comes from environment variables or `.env` (see `app/shared/config.py`):
 `DATABASE_URL`, `REDIS_URL`, `LOG_LEVEL`, `JWT_SECRET`, `JWT_TTL_SECONDS`,
-`FANOUT_THRESHOLD` (default `10000`), and the Phase 06 limits
+`FANOUT_THRESHOLD` (default `10000`), the Phase 06 limits
 `RATE_LIMIT_ENABLED`, `RATE_LIMIT_CAPACITY`, `RATE_LIMIT_REFILL_PER_SECOND`,
-`RATE_LIMIT_BYPASS_TOKEN`. The local `.env` pins:
+`RATE_LIMIT_BYPASS_TOKEN`, and the Phase 07 breaker/probe settings
+`CIRCUIT_BREAKER_FAILURE_THRESHOLD` (3), `CIRCUIT_BREAKER_WINDOW_SECONDS` (10),
+`CIRCUIT_BREAKER_COOLDOWN_SECONDS` (15), `READINESS_TIMEOUT_SECONDS` (2), and
+`REDIS_SOCKET_TIMEOUT` / `REDIS_SOCKET_CONNECT_TIMEOUT` (1 s each). The local `.env` pins:
 
 ```dotenv
 DATABASE_URL=postgresql://postgres:postgres@localhost:5433/pulsefeed
@@ -319,7 +367,7 @@ second `ZADD` cannot duplicate a timeline entry.
 `GET /feed` no longer reads `follows`. It loads the newest `limit + 1` ids from
 `timeline:<viewer_id>` (page boundary = score/ULID position, no offset) and
 hydrates them with one `WHERE id = ANY($1::text[])` query. Responses carry
-`X-Feed-Source: redis` (the Phase 07 fallback will set `postgres-fallback`) and
+`X-Feed-Source: redis` (the Phase 07 fallback sets `postgres-fallback`) and
 still report `X-DB-Queries: 1`.
 
 New commands: `make run-worker` (the worker) and `make backfill`
@@ -673,4 +721,159 @@ retry-after samples ['1000']
 (1000 s, which is what a 0.001 token/s refill implies). The check user and its
 post were removed afterwards, so the seeded dataset is unchanged.
 
-### Phase 07 — pending
+### Phase 07 — Circuit Breaker, Chaos Testing & Final Documentation ✅
+
+**Circuit breaker** (`app/shared/circuit_breaker.py`) wraps every Redis read in
+`GET /feed`. It is a plain async state machine shared by all requests of one API
+process:
+
+| State | Behaviour |
+| --- | --- |
+| `CLOSED` | Redis is used. Transport failures are recorded with a timestamp. |
+| `OPEN` | Entered after **3 transport failures within 10 s** (connection, timeout, OS error, or a dropped link). No Redis call is attempted for **15 s**. |
+| `HALF_OPEN` | After the cooldown, exactly one probe request may try Redis. Success closes the breaker; failure opens it for another 15 s. |
+
+Only transport errors count. A Redis protocol or data error is not an outage,
+so it is not hidden by the breaker. `snapshot()` exposes the state and the
+current failure count for logs and tests.
+
+**Fallback** (`app/api_server/feed.py`): when the breaker is `OPEN`, or when the
+Redis read raises a transport error, the handler runs the untouched Phase 02
+keyset query `FEED_FALLBACK_SQL` (one Postgres JOIN, no OFFSET, no cache) and
+returns HTTP 200 with `X-Feed-Source: postgres-fallback`. A normal Redis page
+keeps `X-Feed-Source: redis` because the breaker closes again after a successful
+probe. Both paths page on the same key (`posts.id` / ULID), so a client that
+paginates through an outage gets no gaps and no duplicates; `tests/test_circuit_breaker.py`
+asserts the two sources return the identical id sequence.
+
+The rate limiter is deliberately **fail-open** for the same reason: if the Lua
+bucket cannot reach Redis, the request is logged and allowed, because Postgres
+is still able to serve it. Without that, an outage of Redis would have turned
+`GET /feed` into a 500 in the rate-limit dependency before the fallback ran.
+
+**Probes** (`app/api_server/health.py`):
+
+- `GET /healthz` — liveness only. Returns `{"status":"ok"}` and touches no
+  Postgres or Redis connection, so a restart policy cannot confuse a slow
+  dependency with a dead process.
+- `GET /readyz` — readiness. Runs `SELECT 1` and `PING` in parallel with a 2 s
+  timeout each. Returns 200
+  `{"status":"ready","checks":{"postgres":"ok","redis":"ok"}}` or 503
+  `{"status":"not ready", ...}` naming the failed store by exception type only.
+
+Config: `CIRCUIT_BREAKER_FAILURE_THRESHOLD=3`,
+`CIRCUIT_BREAKER_WINDOW_SECONDS=10`, `CIRCUIT_BREAKER_COOLDOWN_SECONDS=15`.
+Redis connections now use a 1 s socket and connect timeout, so a frozen (not
+just stopped) Redis becomes a breaker failure instead of a hung request.
+
+Verification — `uv run pytest -q` (72 tests; new files `tests/test_circuit_breaker.py`
+and `tests/test_health.py`):
+
+```text
+$ uv run pytest -q
+........................................................................ [100%]
+72 passed in 18.71s
+```
+
+The breaker test uses a controllable clock and a Redis stand-in that can be
+switched off mid-test. It asserts the whole path: a healthy page is
+`X-Feed-Source: redis` with the breaker `CLOSED`; two failures are tolerated;
+the third opens it; the next request is served by Postgres **without touching
+Redis at all**; 14 s later it is still `OPEN`; at 15 s it is `HALF_OPEN`, one
+probe runs, and with Redis healthy again the page returns to `redis` and the
+breaker is `CLOSED`. A second test proves a failed probe re-opens the breaker.
+
+#### Live chaos run
+
+Command sequence (API started with `RATE_LIMIT_ENABLED=false` so the k6 error
+budget measures availability, not 429s):
+
+```bash
+VUS=50 DURATION=60s k6 run loadtest/baseline.js &
+sleep 8;  docker stop  pulsefeed-redis       # outage starts
+sleep 8;  docker start pulsefeed-redis      # outage ends (~15 s after the trip)
+uv run python scripts/backfill_timelines.py # Redis has no volume, see below
+```
+
+k6 (50 VUs × 60 s, 3 pages per iteration, run through the whole outage):
+
+```text
+{
+  "requests": 21400,
+  "req_per_sec": 355.5,
+  "failed_rate": 0,
+  "p50_ms": 145.1713,
+  "p90_ms": 213.5558,
+  "p99_ms": 332.0359,
+  "max_ms": 575.8249,
+  "server_p50_ms": 121.64,
+  "server_p99_ms": 301.77
+}
+```
+
+`k6` exited 0 and its `http_req_failed: rate<0.01` threshold passed with a
+measured rate of **0**. A parallel sampler (0.1 s sleep between requests)
+recorded the response header and the page size for every request, so the switch
+is visible rather than assumed:
+
+```text
+"requests": 396,  "status_counts": {"200": 396},
+"source_counts": {"redis": 321, "postgres-fallback": 75},
+"transitions": [
+  {"at_s":  0.00, "status": 200, "source": "redis",             "items": 20},
+  {"at_s":  7.42, "status": 200, "source": "postgres-fallback", "items": 20},
+  {"at_s": 22.84, "status": 200, "source": "redis",             "items": 20}
+],
+"fallback_min_items": 20, "fallback_max_items": 20,
+"redis_min_items": 20,    "redis_max_items": 20
+```
+
+Every request in the outage window returned 200 with the same 20 posts; the
+handler moved to Postgres at 7.4 s, stayed there for the 15 s cooldown, and the
+`HALF_OPEN` probe at 22.8 s returned to Redis with a full page. No 5xx, no
+empty page, no sticky fallback.
+
+> The compose Redis has no volume and no persistence enabled, so the restart
+> drops the timelines. The run above rebuilt them with
+> `scripts/backfill_timelines.py` right after `docker start`; that is why the
+> post-recovery pages are full. In production the timelines are rebuildable
+> state, but a persistent volume (or AOF) would avoid the rebuild.
+
+#### Benchmark summary, Phases 02–07
+
+Rows 02–05 and 07 are `k6 run loadtest/baseline.js` against the seeded dataset on
+the same 2-vCPU Docker Desktop host, `127.0.0.1`, 3 pages per iteration. These
+are separate runs taken when each phase landed, not one controlled sweep, so
+compare rows for the *shape* of the change, not as an A/B of one code change.
+Phase 06 added no load run of its own.
+
+| Phase | Load | Requests | Throughput | p50 | p99 | Failed | Main change |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 02 naive JOIN | 100 VUs × 30 s | 16,344 | 542 req/s | 162.5 ms | 534.1 ms | 0% | Direct Postgres JOIN, keyset pagination |
+| 03 Redis timeline | 100 VUs × 30 s | 12,628 | 418 req/s | 230.0 ms | 446.1 ms | 0% | Pre-pushed timelines, one hydration query |
+| 04 Hybrid cutover | 100 VUs × 30 s | 8,700 | 286.8 req/s | 341.1 ms | 477.1 ms | 0% | Celebrity posts merged at read time (0 fanout writes) |
+| 05 Cache + singleflight | 100 VUs × 30 s | not recorded | 249–294 req/s | 273–350 ms | 484–1,730 ms | 0% | Warm pages skip hydration; 200 readers collapse to 1 query |
+| 06 Auth + Lua limiter | no load run | — | — | — | — | — | JWT + Argon2 off-thread; atomic token bucket (one extra Redis round trip per request) |
+| 07 Chaos run | 50 VUs × 60 s | 21,400 | 355.5 req/s | 145.2 ms | 332.0 ms | **0%** | Redis stopped mid-run; traffic served by Postgres fallback, then back to Redis |
+| 07 server-side | same run | — | — | 121.6 ms | 301.8 ms | — | `X-Response-Time-Ms` inside the API process |
+
+Reading the table:
+
+- The Phase 02 JOIN was already cheap for this dataset (viewers follow ~10
+  authors with one post each), so Phase 03 traded a little p50 for p99 stability
+  and a read path that never touches `follows`.
+- Phase 04 adds a celebrity-followee lookup to every read, which costs
+  throughput when k6 and uvicorn share two vCPUs, but removes the 5.9 s celebrity
+  write stall measured in its own run.
+- The Phase 05 run is dominated by host contention; its win shows as server p50
+  (317 → 231–254 ms) and as one fewer query on a warm page, not as throughput.
+  The spec's "throughput increases further" did not happen here. Phase 06 added
+  a Redis round trip per request and is verified by tests, not by k6.
+- Phase 07's row is a resilience run at half the VUs, so it is not a speed
+  claim. Its point is the `Failed` column: 0% while Redis was gone, and page
+  content and pagination stayed identical on both sources.
+
+Phase 07 closes the eight-phase plan. `SPEC.md` is fully implemented; the
+remaining known limits are the single-process breaker (one per API worker), the
+non-persistent Redis in compose, and the untested multi-worker scenario, each
+listed here rather than assumed away.

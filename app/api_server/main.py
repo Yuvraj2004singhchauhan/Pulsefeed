@@ -11,6 +11,7 @@ from fastapi.responses import Response
 
 from app.api_server.auth import router as auth_router
 from app.api_server.feed import router as feed_router
+from app.api_server.health import router as health_router
 from app.api_server.posts import router as posts_router
 from app.api_server.users import router as users_router
 from app.shared.db import QueryCounter, close_pool, current_query_counter, init_pool
@@ -45,8 +46,9 @@ async def _timing_middleware(request: Request, call_next) -> Response:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="PulseFeed API", version="0.6.0", lifespan=lifespan)
+    app = FastAPI(title="PulseFeed API", version="0.7.0", lifespan=lifespan)
     app.middleware("http")(_timing_middleware)
+    app.include_router(health_router)
     app.include_router(auth_router)
     app.include_router(users_router)
     app.include_router(posts_router)
