@@ -873,7 +873,4 @@ Reading the table:
   claim. Its point is the `Failed` column: 0% while Redis was gone, and page
   content and pagination stayed identical on both sources.
 
-Phase 07 closes the eight-phase plan. `SPEC.md` is fully implemented; the
-remaining known limits are the single-process breaker (one per API worker), the
-non-persistent Redis in compose, and the untested multi-worker scenario, each
-listed here rather than assumed away.
+
